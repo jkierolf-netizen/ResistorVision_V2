@@ -1,0 +1,5 @@
+const CACHE_NAME="resistorvision-body-v4-d636954f35719f31";
+const FILES=["./index.html","./style.css","./app.js","./decoder.js","./inference-worker.js","./manifest.json","./model_config.json","./models/resistorvision.onnx","./icons/icon-192.png","./icons/icon-512.png"];
+self.addEventListener("install",e=>e.waitUntil((async()=>{const c=await caches.open(CACHE_NAME);await c.addAll(FILES.map(f=>new Request(f,{cache:"reload"})));await self.skipWaiting();})()));
+self.addEventListener("activate",e=>e.waitUntil((async()=>{for(const k of await caches.keys())if(k.startsWith("resistorvision-")&&k!==CACHE_NAME)await caches.delete(k);await self.clients.claim();})()));
+self.addEventListener("fetch",e=>{if(e.request.method!=="GET"||new URL(e.request.url).origin!==self.location.origin)return;e.respondWith((async()=>{const c=await caches.open(CACHE_NAME);try{const r=await fetch(e.request);if(r.ok)await c.put(e.request,r.clone());return r;}catch(err){const cached=await c.match(e.request);if(cached)return cached;throw err;}})());});

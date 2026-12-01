@@ -1,0 +1,94 @@
+{
+    "model_name": "ResistorVision",
+    "architecture": "YOLOv8n",
+    "model_file": "models/resistorvision.onnx",
+    "input_name": "images",
+    "output_name": "output0",
+    "input_shape": [
+        1,
+        3,
+        640,
+        640
+    ],
+    "output_shape": [
+        1,
+        17,
+        8400
+    ],
+    "input_size": 640,
+    "num_classes": 13,
+    "class_names": [
+        "resistor",
+        "black",
+        "brown",
+        "red",
+        "orange",
+        "yellow",
+        "green",
+        "blue",
+        "violet",
+        "gray",
+        "white",
+        "gold",
+        "silver"
+    ],
+    "confidence_threshold": 0.545,
+    "nms_iou": 0.7,
+    "gap_ratio": 1.1,
+    "alignment_ratio_limit": 0.35,
+    "resistor_box_margin": 0.05,
+    "supported_calculation_bands": [
+        3,
+        4,
+        5
+    ],
+    "automatic_recognition_bands": [
+        4,
+        5
+    ],
+    "preprocessing": {
+        "method": "letterbox",
+        "padding_value": 114,
+        "color_order": "RGB",
+        "normalization": 255.0,
+        "layout": "NCHW"
+    },
+    "postprocessing": {
+        "class_aware_nms": true,
+        "max_detections": 300
+    },
+    "model_sha256": "2ea39ffc612d46cae33afdfd90e0df063b30faa01334261631d6efb98d20fe10",
+    "experimental_automatic_recognition_bands": [
+        3,
+        4,
+        5
+    ],
+    "scanner_release": "body-v4",
+    "camera_target_fps": 30,
+    "inference_backend": "wasm-worker-1thread",
+    "scanner_source_sha256": {
+        "index.html": "1b86b0feb2fc18f8909e24a40d4925a16c9c19ff53355c1e9b192b24bf102142",
+        "style.css": "01b50a5bbe848ac520a88e7e2e275a3c432aa6b07e9192c5c0af7103fd602cc7",
+        "app.js": "2125fc8351255dfc204b43a95ac42adf18a3a378afb913b609fea069c8368681",
+        "decoder.js": "442b1297235a9c6d81de997d9e5d45972b63382315edcb828c1ca753979182eb",
+        "inference-worker.js": "ce7f80afe3a9b20f0f5478b8f4b2538fdbb94d0f2ef651d03fb8dca51b8d1fa8",
+        "manifest.json": "3f98029e47f15329e9caf0de616156d68c284ca6a5672f34ac5d16d13f83d28d",
+        "icons/icon-192.png": "14203a45806b5c91c261817871a12dfcd3b644aa2848c789316d4aec58cf867a",
+        "icons/icon-512.png": "a76135f2af63097aeac0f0b61918c5bf4b3f1c6161a5e5c5ed5803433e3d8995",
+        "sw.js": "de6f43a3e070d1a615aa416da64a2b860a65f6c28e252e0dc7337de3ce5b27ec"
+    },
+    "three_band_edge_hint": true,
+    "roi": {
+        "width_fraction": 0.64,
+        "height_fraction": 0.48,
+        "body_min": 0.38,
+        "body_success_min": 0.49,
+        "band_min": 0.29,
+        "raw_band_min": 0.1,
+        "mean_band_min": 0.45,
+        "extra_band_min": 0.23,
+        "three_band_min": 0.52,
+        "profile_body_min": 0.7,
+        "profile_reference_min": 0.47
+    }
+}
