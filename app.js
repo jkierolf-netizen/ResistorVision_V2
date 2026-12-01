@@ -3,9 +3,13 @@ const $ = id => document.getElementById(id);
 const video=$("video"), preview=$("preview"), previewCtx=preview.getContext("2d"), placeholder=$("placeholder");
 const startBtn=$("startBtn"), stopBtn=$("stopBtn"), imageInput=$("imageInput"), bandMode=$("bandMode"), scanStatus=$("scanStatus");
 let config, configHash="", worker, ready=false, cameraStream=null, scanning=false, opening=false, pending=null, generation=0, nextId=0;
-let frameHandle=null, frameType="", lastMedia=-1, lastLaunch=-Infinity, overlayTimer=null, lastUiKey="", streakKey="", streak=0, streakBox=null;
+let frameHandle=null, frameType="", lastMedia=-1, lastLaunch=-Infinity, overlayTimer=null, lastUiKey="";
+let agreement=null, readingTimer=null, qualityContext=null, qualityHistory=[], lastQualityTime=-Infinity, frameWait=null;
+const QUALITY_SAMPLE_INTERVAL_MS = 60;
+const MAX_FRAME_WAIT_MS = 105;
 let frameSample=null, previewFps=null, recentCompletions=[], trial=null, completedTrial=null, trialTimer=null;
 const SCANNER_RELEASE = "body-v4";
+const SCANNER_REVISION = "v4.2";
 const MIN_SCAN_INTERVAL_MS=80, TRIAL_MS=30000;
 function setStatus(message) {
     scanStatus.textContent = message;
@@ -199,10 +203,12 @@ function buttons(){
 function resetVisual(){
   $("diagnostics").textContent="No inference yet.";
   clearTimeout(overlayTimer); previewCtx.clearRect(0,0,preview.width,preview.height);
-  lastUiKey=""; streakKey=""; streak=0; streakBox=null; clearResult();
+  clearTimeout(readingTimer);
+  agreement=null; lastUiKey=""; clearResult();
 }
 function resetTelemetry(){
   frameSample=null; previewFps=null; recentCompletions=[]; lastMedia=-1; lastLaunch=-Infinity;
+  qualityHistory=[]; lastQualityTime=-Infinity; frameWait=null;
   $("cameraFps").textContent="Preview: -- FPS"; $("inferenceFps").textContent="AI: -- scans/s";
 }
 function cancelFrame(){
@@ -225,7 +231,10 @@ async function initialize(){
     const response=await fetch("model_config.json",{cache:"no-cache"}); if(!response.ok) throw Error("Model configuration unavailable");
     const bytes=await response.arrayBuffer(); config=JSON.parse(new TextDecoder().decode(bytes));
     configHash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),x=>x.toString(16).padStart(2,"0")).join("");
-    if(config.scanner_release!==SCANNER_RELEASE || !Array.isArray(config.experimental_automatic_recognition_bands)) throw Error("Run updated notebook 07B and redeploy all files.");
+    if (config.scanner_release !== SCANNER_RELEASE || config.scanner_revision !== SCANNER_REVISION ||
+        !Array.isArray(config.experimental_automatic_recognition_bands)) {
+        throw Error(`Scanner assets mismatch. Publish the complete ${SCANNER_REVISION} release.`);
+    }
     worker=new Worker("./inference-worker.js"); worker.onmessage=onWorker; worker.onerror=e=>fatal(e.message||"Worker failed to start"); worker.onmessageerror=()=>fatal("Worker message error");
     worker.postMessage({type:"init",config});
     $("modelStatus").textContent="Loading and warming up AI worker...";
@@ -237,6 +246,45 @@ function scheduleFrame(version){
     frameType="video"; frameHandle=video.requestVideoFrameCallback((now,meta)=>onFrame(version,now,meta));
   }else{frameType="raf"; frameHandle=requestAnimationFrame(now=>onFrame(version,now,null));}
 }
+function frameSharpness(source, crop, context) {
+    const {width, height} = context.canvas;
+    context.drawImage(source, crop.x, crop.y, crop.width, crop.height, 0, 0, width, height);
+    const data = context.getImageData(0, 0, width, height).data;
+    const luminance = i => (data[i] + 2 * data[i + 1] + data[i + 2]) / 4;
+    // The mean absolute Laplacian drops when movement smears fine edges.
+    let detail = 0;
+    for (let y = 1; y < height - 1; y++) {
+        for (let x = 1; x < width - 1; x++) {
+            const i = 4 * (y * width + x);
+            detail += Math.abs(4 * luminance(i) - luminance(i - 4) - luminance(i + 4) -
+                luminance(i - 4 * width) - luminance(i + 4 * width));
+        }
+    }
+    return detail / ((width - 2) * (height - 2));
+}
+
+function sampleCameraSharpness() {
+    if (!qualityContext) {
+        const canvas = document.createElement("canvas");
+        canvas.width = 128;
+        canvas.height = 80;
+        qualityContext = canvas.getContext("2d", {willReadFrequently:true});
+    }
+    if (!qualityContext) return null;
+    const width = video.videoWidth * config.roi.width_fraction;
+    const height = video.videoHeight * config.roi.height_fraction;
+    return frameSharpness(video, {
+        x: (video.videoWidth - width) / 2, y: (video.videoHeight - height) / 2, width, height
+    }, qualityContext);
+}
+
+function acceptCameraFrame(now, sharpness) {
+    if (frameWait === null) frameWait = now;
+    const recentBest = Math.max(3, ...qualityHistory.map(sample => sample.score));
+    return sharpness === null || sharpness >= .73 * recentBest ||
+        now - frameWait >= MAX_FRAME_WAIT_MS;
+}
+
 function onFrame(version,now,meta){
   frameHandle=null; if(!scanning||version!==generation)return;
   if(meta && Number.isFinite(meta.presentedFrames)){
@@ -249,14 +297,29 @@ function onFrame(version,now,meta){
     }
     if(trial && now<=trial.deadline){ if(!trial.firstFrame)trial.firstFrame=sample; trial.lastFrame=sample; }
   }
-  if(video.readyState>=2 && video.currentTime!==lastMedia){
-    lastMedia=video.currentTime;
-    if(!pending && now-lastLaunch>=MIN_SCAN_INTERVAL_MS){lastLaunch=now; launch(video,version,"live");}
+  const mediaTime = meta?.mediaTime ?? video.currentTime;
+  if (video.readyState >= 2 && video.videoWidth > 0 && mediaTime !== lastMedia) {
+    lastMedia = mediaTime;
+    const canLaunch = !pending && now - lastLaunch >= MIN_SCAN_INTERVAL_MS;
+    if (canLaunch || now - lastQualityTime >= QUALITY_SAMPLE_INTERVAL_MS) {
+      let score = null;
+      try { score = sampleCameraSharpness(); } catch { /* Fall back to the current frame. */ }
+      lastQualityTime = now;
+      qualityHistory = qualityHistory.filter(sample => now - sample.time <= 390);
+      if (canLaunch && acceptCameraFrame(now, score)) {
+        const requestedAt = frameWait;
+        frameWait = null;
+        lastLaunch = now;
+        launch(video, version, "live", requestedAt);
+      }
+      if (score !== null) qualityHistory.push({time:now, score});
+    }
   }
   scheduleFrame(version);
 }
-async function launch(source,version,kind){
-  const task={id:++nextId,version,kind,start:performance.now(),mode:bandMode.value,trialId:trial?.id??null};
+async function launch(source,version,kind,requestedAt=performance.now()){
+  const task={id:++nextId,version,kind,start:requestedAt,mode:bandMode.value,
+    trialId:trial && requestedAt>=trial.start ? trial.id : null};
   pending=task; buttons(); let bitmap;
   try{
     bitmap=await createImageBitmap(source);
@@ -266,44 +329,93 @@ async function launch(source,version,kind){
 }
 function sameLocation(a, b) {
     if (!a || !b) return false;
-    const width = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
-    const height = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+    const overlapWidth = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+    const overlapHeight = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
     const area = box => (box[2] - box[0]) * (box[3] - box[1]);
-    return width * height >= Math.min(area(a), area(b)) * 0.55;
+    const smaller = Math.min(area(a), area(b));
+    if (smaller < .32 * Math.max(area(a), area(b))) return false;
+    const dx = (a[0] + a[2] - b[0] - b[2]) / 2;
+    const dy = (a[1] + a[3] - b[1] - b[3]) / 2;
+    const length = Math.min(Math.max(a[2]-a[0], a[3]-a[1]), Math.max(b[2]-b[0], b[3]-b[1]));
+    return overlapWidth * overlapHeight >= .30 * smaller || Math.hypot(dx, dy) <= .32 * length;
 }
 
-function updateStable(result, latency, task, body) {
-    const key = result.status === "success"
-        ? result.colors.join(",")
-        : `${result.status}|${result.band_count}`;
-    if (key === streakKey && sameLocation(streakBox, body?.box)) {
-        streak++;
-    } else {
-        streakKey = key;
-        streak = 1;
-    }
-    streakBox = body?.box ?? null;
+function expireReading(delay) {
+    clearTimeout(readingTimer);
+    readingTimer = setTimeout(() => {
+        agreement = null;
+        lastUiKey = "";
+        clearResult();
+        setStatus("Center the resistor so its bands are sharp.");
+    }, delay);
+}
 
-    const needed = task.kind === "upload" ? 1 : (result.band_count === 3 || result.evidence === "color_profile" ? 3 : 2);
-    if (result.status === "success" && streak < needed) {
+function updateStable(result, latency, task, body, now=performance.now()) {
+    if (task.kind === "upload") {
+        displayResult(result, latency);
+        return result.status === "success";
+    }
+
+    const box = body?.box;
+    const success = result.status === "success" && !!box;
+    const key = success ? result.colors.join(",") : "";
+    const gapLimit = Math.min(3600, Math.max(1250, latency * 2.2 + 180));
+    const recent = agreement && now - agreement.lastHit <= gapLimit;
+    if (!success) {
+        const briefMiss = recent && agreement.misses === 0 &&
+            result.status !== "multiple_resistors" && (!box || sameLocation(agreement.box, box));
+        if (briefMiss) {
+            agreement.misses++;
+            if (agreement.confirmed) {
+                setStatus("Rechecking the last reading…");
+                lastUiKey = "";
+                expireReading(Math.min(1200, Math.max(750, latency + 150)));
+            }
+            return false;
+        }
+        agreement = null;
+        clearTimeout(readingTimer);
+        lastUiKey = "";
+        displayResult(result, latency);
+        return false;
+    }
+
+    const required = result.band_count === 3 || result.evidence === "color_profile" ? 3 : 2;
+    if (recent && agreement.key === key && sameLocation(agreement.box, box)) {
+        agreement.count++;
+        agreement.lastHit = now;
+        agreement.box = box;
+        agreement.misses = 0;
+        agreement.required = Math.max(agreement.required, required);
+    } else {
+        clearTimeout(readingTimer);
+        agreement = {key, box, count:1, misses:0, required, lastHit:now, confirmed:false};
+        lastUiKey = "";
+    }
+
+    if (agreement.count < agreement.required && !agreement.confirmed) {
         if (lastUiKey !== "confirming") {
             clearResult();
-            setStatus("Confirming reading...");
+            setStatus("Confirming reading…");
             lastUiKey = "confirming";
         }
         $("latency").textContent = `${latency.toFixed(1)} ms`;
         return false;
     }
-    if (key !== lastUiKey) {
+
+    agreement.confirmed = true;
+    expireReading(Math.min(2300, Math.max(1100, latency * 1.7 + 350)));
+    const uiKey = [key, result.direction, result.evidence].join("|");
+    if (uiKey !== lastUiKey) {
         displayResult(result, latency);
-        lastUiKey = key;
+        lastUiKey = uiKey;
     } else {
         $("latency").textContent = `${latency.toFixed(1)} ms`;
     }
-    return result.status === "success";
+    return true;
 }
 function onWorker({data:m}){
-  if(m.type==="ready"){ready=true;$("modelStatus").textContent="AI ready • Resistor scanner v4.1";$("modelStatus").className="status ready";buttons();setStatus("Start scanner or upload an image.");return;}
+  if(m.type==="ready"){ready=true;$("modelStatus").textContent=`AI ready • Resistor scanner ${SCANNER_REVISION}`;$("modelStatus").className="status ready";buttons();setStatus("Start scanner or upload an image.");return;}
   if(m.type==="fatal"){fatal(m.message);return;}
   if(!pending||m.id!==pending.id)return;
   const task=pending;pending=null;buttons();
@@ -311,7 +423,7 @@ function onWorker({data:m}){
   if(m.type==="error"){if(task.kind==="upload"&&uploadBitmap){uploadBitmap.close();uploadBitmap=null;}if(trial)abortTrial("Trial cancelled: inference failed.");resetVisual();if(scanning)drawGuide(video.videoWidth,video.videoHeight);setStatus("Inference error: "+m.message);return;}
   if(m.type!=="result")return;
   const now=performance.now(), latency=now-task.start;
-  const displayed=updateStable(m.decoded,latency,task,m.detections.find(d => d.class === "resistor"));
+  const displayed=updateStable(m.decoded,latency,task,m.detections.find(d => d.class === "resistor"),now);
   $("diagnostics").textContent=`Selected: ${m.pass} | ${m.pass_count} CNN pass(es) | ${m.decoded.status}\n`+m.pass_details.map(p=>`${p.pass}: ${p.status} • ${p.detections.map(d=>`${d.class} ${Math.round(d.confidence*100)}%`).join("; ")||"none"}`).join("\n");
   if(task.kind==="live"){
     // Transparent boxes only, never a frozen copy of the video. Hide stale overlays.

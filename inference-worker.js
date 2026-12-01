@@ -3,8 +3,11 @@
 importScripts("https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js", "./decoder.js");
 let config, session, inputCanvas, inputCtx, inputBuffer;
 let inFlight = false;
-function preprocess(source, region, halfTurn = false) {
-    const {x, y, w:width, h:height} = region;
+function preprocess(source, region, rotation = 0) {
+    const {x, y, w:sourceWidth, h:sourceHeight} = region;
+    const sideways = rotation === -90;
+    const width = sideways ? sourceHeight : sourceWidth;
+    const height = sideways ? sourceWidth : sourceHeight;
 
     const size = config.input_size;
 
@@ -29,17 +32,17 @@ function preprocess(source, region, halfTurn = false) {
     inputCtx.fillRect(0, 0, size, size);
 
     inputCtx.save();
-    if (halfTurn) {
-        inputCtx.translate(2 * left + newWidth, 2 * top + newHeight);
+    inputCtx.translate(left, top);
+    // Rotate into the model canvas without creating another full-size frame.
+    if (sideways) {
+        inputCtx.translate(0, newHeight);
+        inputCtx.rotate(-Math.PI / 2);
+    } else if (rotation === 180) {
+        inputCtx.translate(newWidth, newHeight);
         inputCtx.scale(-1, -1);
     }
-    inputCtx.drawImage(
-        source, x, y, width, height,
-        left,
-        top,
-        newWidth,
-        newHeight
-    );
+    inputCtx.drawImage(source, x, y, sourceWidth, sourceHeight, 0, 0,
+        sideways ? newHeight : newWidth, sideways ? newWidth : newHeight);
 
     inputCtx.restore();
     const rgba = inputCtx.getImageData(
@@ -387,30 +390,55 @@ function candidateRank(candidate) {
     return (candidate.clipped ? 0 : 10) + Math.min(5, candidate.accepted.length) + candidate.body.confidence;
 }
 
-async function inferPass(bitmap, crop, label, settings, halfTurn = false) {
-    const {tensor, metadata} = preprocess(bitmap, crop, halfTurn);
+function frameCoordinates(detection, crop, rotation) {
+    const [x1, y1, x2, y2] = detection.box;
+    const [cx, cy] = detection.center;
+    if (rotation === 180) {
+        return offsetDetection({
+            ...detection, box:[crop.w-x2,crop.h-y2,crop.w-x1,crop.h-y1],
+            center:[crop.w-cx,crop.h-cy]
+        }, crop);
+    }
+    if (rotation === -90) {
+        return offsetDetection({
+            ...detection, box:[crop.w-y2,x1,crop.w-y1,x2],
+            center:[crop.w-cy,cx]
+        }, crop);
+    }
+    return offsetDetection(detection, crop);
+}
+
+async function inferPass(bitmap, crop, label, settings, rotation = 0) {
+    const {tensor, metadata} = preprocess(bitmap, crop, rotation);
     let outputs;
     try {
         outputs = await session.run({[config.input_name]: tensor});
-        const raw = postprocess(outputs[config.output_name], metadata).map(d => {
-            if (halfTurn) {
-                const [x1,y1,x2,y2] = d.box;
-                d = {...d, box:[crop.w-x2,crop.h-y2,crop.w-x1,crop.h-y1], center:[crop.w-d.center[0],crop.h-d.center[1]]};
-            }
-            return offsetDetection(d, crop);
-        });
-        return {...buildPass(raw, crop, label, settings), crop, halfTurn};
+        const raw = postprocess(outputs[config.output_name], metadata)
+            .map(detection => frameCoordinates(detection, crop, rotation));
+        return {...buildPass(raw, crop, label, settings), crop, rotation};
     } finally {
         tensor.dispose();
         if (outputs) Object.values(outputs).forEach(output => output.dispose());
     }
 }
 
-function unambiguousCNN(bitmap, pass, settings) {
-    if (pass.decoded.status !== "success") return false;
+function checkedPass(bitmap, pass, settings, live) {
+    if (!pass.candidates.length || pass.decoded.status === "multiple_resistors") return null;
+    if (pass.decoded.status !== "success" && !live) return null;
+
     const profile = inspectStripes(bitmap, pass.candidates[0], [pass], settings);
-    return profile?.result?.decoded.colors.join() === pass.decoded.colors.join() &&
-        !needsExtraView(pass.decoded);
+    const result = profile?.result?.decoded;
+    if (!result || needsExtraView(result)) return null;
+
+    if (pass.decoded.status === "success" && result.colors.join() === pass.decoded.colors.join())
+        return pass;
+
+    // A clear four/five-band profile can finish after the first pass when
+    // every stripe has a matching CNN detection and most have strong support.
+    const strongBands = profile.bands.filter(band => band.strong).length;
+    if (live && result.band_count >= 4 && strongBands >= result.band_count - 1 &&
+        profile.bands.every(band => band.supported)) return profile.result;
+    return null;
 }
 
 function needsExtraView(result) {
@@ -426,7 +454,9 @@ async function scanBitmap(bitmap, settings, live) {
     for (const [crop,label] of views) {
         const pass = await inferPass(bitmap,crop,label,settings);
         passes.push(pass);
-        if (pass.decoded.status === "multiple_resistors" || unambiguousCNN(bitmap,pass,settings)) return {chosen:pass,passes};
+        if (pass.decoded.status === "multiple_resistors") return {chosen:pass,passes};
+        const verified = checkedPass(bitmap, pass, settings, live);
+        if (verified) return {chosen:verified,passes};
     }
 
     const assess = () => {
@@ -442,9 +472,14 @@ async function scanBitmap(bitmap, settings, live) {
 
     let evidence = assess();
     const first = evidence.candidates[0];
-    if (first && (!evidence.result || needsExtraView(evidence.result.decoded))) {
-        const original = passes.find(pass=>pass.candidates.includes(first));
-        const alternate = await inferPass(bitmap,original.crop,original.label,settings,true);
+    const partial = passes.find(pass => pass.raw.some(d => d.class !== "resistor" && d.confidence >= .22));
+    if ((!evidence.result || needsExtraView(evidence.result.decoded)) && (first || partial)) {
+        const original = first ? passes.find(pass => pass.candidates.includes(first))
+            : passes.find(pass => pass.label === "full") ?? partial;
+        const box = first?.body.box;
+        const sideways = !box || box[3] - box[1] > 1.25 * (box[2] - box[0]);
+        const rotation = sideways ? -90 : 180;
+        const alternate = await inferPass(bitmap, original.crop, original.label, settings, rotation);
         passes.push(alternate);
         if (alternate.decoded.status === "multiple_resistors") return {chosen:alternate,passes};
         evidence = assess();
@@ -839,7 +874,7 @@ self.onmessage = async ({data:m}) => {
   try {
     const settings={...config, automatic_recognition_bands:m.mode === "experimental" ? config.experimental_automatic_recognition_bands : config.automatic_recognition_bands};
     const {chosen,passes}=await scanBitmap(bitmap,settings,m.live);
-    self.postMessage({type:"result",id:m.id,width:bitmap.width,height:bitmap.height,detections:chosen.detections,decoded:chosen.decoded,pass:chosen.label,pass_count:passes.length,pass_details:passes.map(p=>({pass:p.halfTurn ? p.label + " (180° check)" : p.label,status:p.decoded.status,detections:p.raw.slice(0,30).map(d=>({class:d.class,confidence:d.confidence}))})),worker_ms:performance.now()-t});
+    self.postMessage({type:"result",id:m.id,width:bitmap.width,height:bitmap.height,detections:chosen.detections,decoded:chosen.decoded,pass:chosen.label,pass_count:passes.length,pass_details:passes.map(p=>({pass:p.rotation ? `${p.label} (${Math.abs(p.rotation)}° check)` : p.label,status:p.decoded.status,detections:p.raw.slice(0,30).map(d=>({class:d.class,confidence:d.confidence}))})),worker_ms:performance.now()-t});
   } catch(e) { self.postMessage({type:"error",id:m.id,message:String(e.message || e)}); }
   finally { bitmap.close(); inFlight=false; }
 };
