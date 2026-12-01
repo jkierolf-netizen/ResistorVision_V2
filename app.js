@@ -114,7 +114,7 @@ function displayResult(result, latency) {
             no_resistor:
                 "No resistor found. Center its body in the guide and move closer.",
             uncertain_bands:
-                "Some bands are unclear. Hold steady and reduce glare.",
+                "Band colors or count disagree. Hold steady and reduce glare.",
 
             multiple_resistors:
                 "Please scan only one resistor.",
@@ -274,7 +274,7 @@ function sameLocation(a, b) {
 
 function updateStable(result, latency, task, body) {
     const key = result.status === "success"
-        ? [result.colors.join(","), result.direction, result.evidence ?? "cnn"].join("|")
+        ? result.colors.join(",")
         : `${result.status}|${result.band_count}`;
     if (key === streakKey && sameLocation(streakBox, body?.box)) {
         streak++;
@@ -303,7 +303,7 @@ function updateStable(result, latency, task, body) {
     return result.status === "success";
 }
 function onWorker({data:m}){
-  if(m.type==="ready"){ready=true;$("modelStatus").textContent="AI ready • Resistor scanner v4";$("modelStatus").className="status ready";buttons();setStatus("Start scanner or upload an image.");return;}
+  if(m.type==="ready"){ready=true;$("modelStatus").textContent="AI ready • Resistor scanner v4.1";$("modelStatus").className="status ready";buttons();setStatus("Start scanner or upload an image.");return;}
   if(m.type==="fatal"){fatal(m.message);return;}
   if(!pending||m.id!==pending.id)return;
   const task=pending;pending=null;buttons();

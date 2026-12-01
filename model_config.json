@@ -67,15 +67,15 @@
     "camera_target_fps": 30,
     "inference_backend": "wasm-worker-1thread",
     "scanner_source_sha256": {
-        "index.html": "1b86b0feb2fc18f8909e24a40d4925a16c9c19ff53355c1e9b192b24bf102142",
+        "index.html": "329997b1845289b7c47583da572d3ae309f52f4a4018fb734eda37419e7294b5",
+        "app.js": "732ecb45c62d49432a4c7c99395bca01e50479fab226910c6aa6600df953f0dc",
+        "inference-worker.js": "4791c541d6bbb4fdad78e68d11e5de007169d92b0edb9467a3e757dea23d5074",
+        "decoder.js": "93b0541f42c2785bbc87a233eb6b0a3a9f9443cc2a9828a67a23c501511d9d05",
         "style.css": "01b50a5bbe848ac520a88e7e2e275a3c432aa6b07e9192c5c0af7103fd602cc7",
-        "app.js": "2125fc8351255dfc204b43a95ac42adf18a3a378afb913b609fea069c8368681",
-        "decoder.js": "442b1297235a9c6d81de997d9e5d45972b63382315edcb828c1ca753979182eb",
-        "inference-worker.js": "ce7f80afe3a9b20f0f5478b8f4b2538fdbb94d0f2ef651d03fb8dca51b8d1fa8",
         "manifest.json": "3f98029e47f15329e9caf0de616156d68c284ca6a5672f34ac5d16d13f83d28d",
-        "icons/icon-192.png": "14203a45806b5c91c261817871a12dfcd3b644aa2848c789316d4aec58cf867a",
-        "icons/icon-512.png": "a76135f2af63097aeac0f0b61918c5bf4b3f1c6161a5e5c5ed5803433e3d8995",
-        "sw.js": "de6f43a3e070d1a615aa416da64a2b860a65f6c28e252e0dc7337de3ce5b27ec"
+        "icons/icon-192.png": "d5bb26a4585fd9f6282866671a8c356885dd9cf005cffbafa21325ca5c32003d",
+        "icons/icon-512.png": "dc853b219b7127e31c73cae038f536f30db1cda1049b7a89c1f0f0782ffc0119",
+        "sw.js": "c3a860d69f6069ad32a517f869ed5b1df33b19345b7f9e3911f09f55856ca220"
     },
     "three_band_edge_hint": true,
     "roi": {
@@ -90,5 +90,6 @@
         "three_band_min": 0.52,
         "profile_body_min": 0.7,
         "profile_reference_min": 0.47
-    }
+    },
+    "scanner_revision": "v4.1"
 }

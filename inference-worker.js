@@ -3,7 +3,7 @@
 importScripts("https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js", "./decoder.js");
 let config, session, inputCanvas, inputCtx, inputBuffer;
 let inFlight = false;
-function preprocess(source, region) {
+function preprocess(source, region, halfTurn = false) {
     const {x, y, w:width, h:height} = region;
 
     const size = config.input_size;
@@ -28,6 +28,11 @@ function preprocess(source, region) {
 
     inputCtx.fillRect(0, 0, size, size);
 
+    inputCtx.save();
+    if (halfTurn) {
+        inputCtx.translate(2 * left + newWidth, 2 * top + newHeight);
+        inputCtx.scale(-1, -1);
+    }
     inputCtx.drawImage(
         source, x, y, width, height,
         left,
@@ -36,6 +41,7 @@ function preprocess(source, region) {
         newHeight
     );
 
+    inputCtx.restore();
     const rgba = inputCtx.getImageData(
         0, 0, size, size
     ).data;
@@ -254,13 +260,6 @@ function centerRegion(width, height) {
     return region((width - w) / 2, (height - h) / 2, w, h, width, height);
 }
 
-function bodyRegion(body, width, height) {
-    const [left, top, right, bottom] = body.box;
-    const w = right - left, h = bottom - top;
-    const padding = Math.max(w, h) * 0.17;
-    return region(left - padding, top - padding, w + 2 * padding, h + 2 * padding, width, height);
-}
-
 function offsetDetection(detection, {x, y}) {
     const [left, top, right, bottom] = detection.box;
     return {
@@ -367,13 +366,8 @@ function identifyBody(body, detections, crop, settings) {
     return {body, bands, accepted, decoded, clipped};
 }
 
-function buildPass(raw, crop, label, settings, anchor) {
-    const detectedBodies = mergeBodies(raw);
-    // A tight crop may improve band detections even if the body class is missed there.
-    const bodies = anchor ? [detectedBodies.find(body => sameBody(body, anchor) &&
-        overlapArea(body.box, anchor.box) >= 0.60 * boxArea(anchor.box) &&
-        !touchesEdge(body, crop)) ?? anchor] : detectedBodies;
-    const candidates = bodies.map(body => identifyBody(body, raw, crop, settings));
+function buildPass(raw, crop, label, settings) {
+    const candidates = mergeBodies(raw).map(body => identifyBody(body, raw, crop, settings));
     const supported = candidates.filter(candidate => !candidate.clipped &&
         candidate.body.confidence >= config.roi.body_success_min &&
         candidate.accepted.filter(band => band.confidence >= config.roi.mean_band_min).length >= 2);
@@ -393,66 +387,293 @@ function candidateRank(candidate) {
     return (candidate.clipped ? 0 : 10) + Math.min(5, candidate.accepted.length) + candidate.body.confidence;
 }
 
-async function inferPass(bitmap, crop, label, settings, anchor = null) {
-    const {tensor, metadata} = preprocess(bitmap, crop);
+async function inferPass(bitmap, crop, label, settings, halfTurn = false) {
+    const {tensor, metadata} = preprocess(bitmap, crop, halfTurn);
     let outputs;
     try {
         outputs = await session.run({[config.input_name]: tensor});
-        const raw = postprocess(outputs[config.output_name], metadata).map(d => offsetDetection(d, crop));
-        return buildPass(raw, crop, label, settings, anchor);
+        const raw = postprocess(outputs[config.output_name], metadata).map(d => {
+            if (halfTurn) {
+                const [x1,y1,x2,y2] = d.box;
+                d = {...d, box:[crop.w-x2,crop.h-y2,crop.w-x1,crop.h-y1], center:[crop.w-d.center[0],crop.h-d.center[1]]};
+            }
+            return offsetDetection(d, crop);
+        });
+        return {...buildPass(raw, crop, label, settings), crop, halfTurn};
     } finally {
         tensor.dispose();
         if (outputs) Object.values(outputs).forEach(output => output.dispose());
     }
 }
 
+function unambiguousCNN(bitmap, pass, settings) {
+    if (pass.decoded.status !== "success") return false;
+    const profile = inspectStripes(bitmap, pass.candidates[0], [pass], settings);
+    return profile?.result?.decoded.colors.join() === pass.decoded.colors.join() &&
+        !needsExtraView(pass.decoded);
+}
+
+function needsExtraView(result) {
+    return result.band_count === 4 && !['gold','silver'].includes(result.colors.at(-1));
+}
+
 async function scanBitmap(bitmap, settings, live) {
-    const width = bitmap.width, height = bitmap.height;
-    const full = {x: 0, y: 0, w: width, h: height};
-    const center = centerRegion(width, height);
-    const widerPass = live ? [full, "full"] : [center, "center_roi"];
-    const initial = live ? [center, "center_roi"] : [full, "full"];
-    const passes = [await inferPass(bitmap, ...initial, settings)];
-    const terminal = pass => ["success", "multiple_resistors"].includes(pass.decoded.status);
-    if (terminal(passes[0])) return {chosen: passes[0], passes};
-
-    let anchor = passes[0].candidates.find(candidate => !candidate.clipped)?.body;
-    if (!anchor && center.w * center.h < width * height) {
-        passes.push(await inferPass(bitmap, ...widerPass, settings));
-        if (terminal(passes.at(-1))) return {chosen: passes.at(-1), passes};
-        anchor = passes.at(-1).candidates.find(candidate => !candidate.clipped)?.body;
+    const {width,height} = bitmap;
+    const full = {x:0,y:0,w:width,h:height};
+    const center = centerRegion(width,height);
+    const views = live ? [[center,"center_roi"],[full,"full"]] : [[full,"full"],[center,"center_roi"]];
+    const passes = [];
+    for (const [crop,label] of views) {
+        const pass = await inferPass(bitmap,crop,label,settings);
+        passes.push(pass);
+        if (pass.decoded.status === "multiple_resistors" || unambiguousCNN(bitmap,pass,settings)) return {chosen:pass,passes};
     }
-    if (anchor) {
-        const crop = bodyRegion(anchor, width, height);
-        if (Math.min(crop.w, crop.h) >= 8 && crop.w * crop.h < width * height * 0.88) {
-            passes.push(await inferPass(bitmap, crop, "body_roi", settings, anchor));
-            if (terminal(passes.at(-1))) return {chosen: passes.at(-1), passes};
+
+    const assess = () => {
+        const candidates = passes.flatMap(pass=>pass.candidates)
+            .filter(candidate=>!candidate.clipped)
+            .sort((a,b)=>candidateRank(b)-candidateRank(a));
+        const checked = candidates.slice(0,5).map(candidate=>inspectStripes(bitmap,candidate,passes,settings));
+        const results = checked.flatMap(check=>check?.result ? [check.result]:[]);
+        const sequences = new Set(results.map(pass=>pass.decoded.colors.join()));
+        const conflict = sequences.size > 1 || results.some(result=>!sameBody(result.detections[0],results[0].detections[0]));
+        return {candidates,checked,result:results.length&&!conflict?results[0]:null,conflict};
+    };
+
+    let evidence = assess();
+    const first = evidence.candidates[0];
+    if (first && (!evidence.result || needsExtraView(evidence.result.decoded))) {
+        const original = passes.find(pass=>pass.candidates.includes(first));
+        const alternate = await inferPass(bitmap,original.crop,original.label,settings,true);
+        passes.push(alternate);
+        if (alternate.decoded.status === "multiple_resistors") return {chosen:alternate,passes};
+        evidence = assess();
+    }
+    if (evidence.result) {
+        const result=evidence.result.decoded;
+        const oppositeTolerance=needsExtraView(result) && passes.some(pass=>pass.decoded.status==='success' &&
+            pass.decoded.band_count===4 && pass.decoded.colors.slice(0,-1).join()===result.colors.slice(0,-1).join() &&
+            ['gold','silver'].includes(pass.decoded.colors.at(-1)));
+        if (!oppositeTolerance) return {chosen:evidence.result,passes};
+        evidence.conflict=true;
+    }
+
+    // A verified repeat can rescue colors outside the tan/blue profile rules.
+    // A conflicting visible count or a three-band result requires another frame.
+    const complete = passes.filter(pass=>pass.decoded.status==='success' &&
+        pass.decoded.band_count>=4 && pass.decoded.mean_band_confidence>=.53);
+    if (!evidence.conflict && complete.length>=2) {
+        const reference=complete[0];
+        const agrees=complete.every(pass=>pass.decoded.colors.join()===reference.decoded.colors.join() &&
+            sameBody(pass.detections[0],reference.detections[0]));
+        const countAgrees=evidence.checked.every(check=>!check || check.count<3 || check.count===reference.decoded.band_count);
+        if (agrees && countAgrees) return {chosen:reference,passes};
+    }
+
+    const recovered = recoverBodyProfile(bitmap,evidence.candidates,settings);
+    if (recovered && !evidence.conflict && !evidence.checked.some(check=>check&&check.count>recovered.decoded.band_count))
+        return {chosen:recovered,passes};
+
+    const best = evidence.candidates[0];
+    const chosen = passes.find(pass=>pass.candidates.includes(best)) ?? passes[0];
+    if (chosen.decoded.status === "success" || evidence.conflict)
+        return {chosen:{...chosen,decoded:decoderFailure("uncertain_bands",chosen.decoded.band_count)},passes};
+    return {chosen,passes};
+}
+
+// Use recurring body paint on either side of a stripe to check the CNN's count
+// and to read clear stripes omitted by the CNN. This never localizes a body.
+function stripeAxis(body, bands) {
+    const [x1,y1,x2,y2] = body.box;
+    const horizontal = x2 - x1 >= y2 - y1;
+    const major = horizontal ? 0 : 1;
+    const length = body.box[major+2] - body.box[major];
+    const slopes = [];
+    for (const a of bands) {
+        for (const b of bands) {
+            const run = b.center[major] - a.center[major];
+            if (run < .26 * length || a.confidence < .20 || b.confidence < .20) continue;
+            const slope = (b.center[1-major] - a.center[1-major]) / run;
+            if (Math.abs(slope) <= 1.15) slopes.push(slope);
         }
     }
+    const medianSlope = slopes.length ? median(slopes) : 0;
+    const slope = Math.abs(medianSlope) < .16 && length > 2 * Math.min(x2-x1,y2-y1) ? 0 : medianSlope;
+    const axis = horizontal ? [1,slope] : [slope,1];
+    const norm = Math.hypot(...axis);
+    return axis.map(n => n/norm);
+}
 
-    if (live && !passes.some(pass => pass.label === "full")) {
-        const wide = await inferPass(bitmap, full, "full", settings);
-        passes.push(wide);
-        if (wide.decoded.status === "multiple_resistors" ||
-            (wide.decoded.status === "success" && (!anchor || sameBody(anchor, wide.candidates[0].body)))) {
-            return {chosen: wide, passes};
+function profileBody(candidate, passes) {
+    const body = candidate.body;
+    let bounds = [...body.box];
+    for (const pass of passes) {
+        for (const d of pass.raw) {
+            if (d.class !== 'resistor' || d.confidence < .40 || overlapArea(d.box, body.box) < .32 * Math.min(boxArea(d.box),boxArea(body.box))) continue;
+            bounds = bounds.map((edge,i) => i<2 ? Math.min(edge,d.box[i]) : Math.max(edge,d.box[i]));
         }
     }
+    const [x1,y1,x2,y2]=bounds;
+    if (boxArea(bounds) > boxArea(body.box)*2.5) return body;
+    return {...body,box:bounds,center:[(x1+x2)/2,(y1+y2)/2]};
+}
 
-    // Recover only a complete, corroborated stripe pattern on a CNN-localized body.
-    const pictureChecks = passes.flatMap(pass => pass.candidates)
-        .filter(candidate => !anchor || sameBody(candidate.body, anchor))
-        .sort((a, b) => candidateRank(b) - candidateRank(a));
-    const recovered = recoverBodyProfile(bitmap, pictureChecks, settings);
-    if (recovered) return {chosen: recovered, passes};
-    const chosen = passes.reduce((a, b) => {
-        const rank = pass => {
-            const best = pass.candidates[0];
-            return best && (!anchor || sameBody(anchor, best.body)) ? candidateRank(best) : -1;
-        };
-        return rank(b) > rank(a) ? b : a;
-    });
-    return {chosen, passes};
+function readStripeGrid(bitmap, body, axis) {
+    const [ux,uy] = axis;
+    const [x,y] = body.center;
+    const [left,top,right,bottom] = body.box;
+    const [start,end] = lineBoxInterval(body.center,axis,body.box);
+    const length = end - start;
+    if (length < 50) return null;
+    const thickness = Math.min(right-left,bottom-top) /
+        (Math.max(Math.abs(ux),Math.abs(uy)) + .95*Math.min(Math.abs(ux),Math.abs(uy)));
+    const half = thickness * .26;
+    const width = 200, height=11;
+    const offset = length*.40;
+    const x0=x+(start-offset)*ux, y0=y+(start-offset)*uy;
+    const along=width/(length+2*offset), across=height/(2*half);
+    const point=(i,t=0)=>[x0+i*ux/along-t*uy,y0+i*uy/along+t*ux];
+    const canvas = new OffscreenCanvas(width,height);
+    const ctx = canvas.getContext('2d',{willReadFrequently:true});
+    ctx.setTransform(ux*along,-uy*across,uy*along,ux*across,-(ux*x0+uy*y0)*along,(uy*x0-ux*y0)*across+height/2);
+    ctx.drawImage(bitmap,0,0);
+    const pixels=ctx.getImageData(0,0,width,height).data;
+    const grid=Array.from({length:width},(_,i)=>Array.from({length:height},(_,j)=>{
+        const off=4*(j*width+i);
+        return [pixels[off],pixels[off+1],pixels[off+2]];
+    }));
+    const rgb=grid.map(col=>[0,1,2].map(c=>median(col.map(p=>p[c]))));
+    const position=([x,y])=>((x-x0)*ux+(y-y0)*uy)*along;
+    return {grid,rgb,point,position,half,length,offset,along};
+}
+
+function colorDistance(a,b) {
+    return Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2])/Math.sqrt(3);
+}
+function lightness([r,g,b]) {
+    return .21*r+.72*g+.07*b;
+}
+
+function boxStripes(strip) {
+    const {grid,rgb,length,offset,along}=strip;
+    const lo=Math.round(offset*along), hi=Math.round((offset+length)*along);
+    const material=rgb.slice(lo,hi);
+    // Estimate the paint color from the most frequent stable color between bands.
+    const tolerance = c => Math.max(10, lightness(c)*.106);
+    const score = c => material.filter(p=>colorDistance(c,p)<=tolerance(c)).length;
+    const samples=material.filter((c,i)=>i%3===1 && colorDistance(c,material[i+1]??c)<5);
+    if (!samples.length) return null;
+    const paint=samples.reduce((best,c)=>score(c)>score(best)?c:best);
+    if(score(paint)<material.length*.23) return null;
+    const threshold=Math.max(13,lightness(paint)*.13);
+    const bluePaint=paint[2]-paint[0]>=26 && paint[2]-paint[1]>=12;
+    const tanPaint=paint[0]-paint[2]>=12 && paint[0]>=paint[1]+4;
+    if(!bluePaint&&!tanPaint) return null;
+    const mask=rgb.map(c=>colorDistance(c,paint)>=threshold);
+    const stable=mask.map((v,i)=>mask[i-1]===mask[i+1]?mask[i-1]:v);
+    const bands=[];
+    for(let i=0;i<rgb.length;) {
+        let j=i+1;
+        while(j<rgb.length&&stable[j]===stable[i])j++;
+        const width=(j-i)/along;
+        if(stable[i] && i>2 && j<rgb.length-2 && width>=length*.019 && width<=length*.18){
+            const center=Math.floor((i+j)/2);
+            const patch=rgb.slice(Math.floor((i+center)/2),Math.ceil((j+center)/2));
+            const color=[0,1,2].map(c=>median(patch.map(p=>p[c])));
+            // A physical band crosses the midsection. Isolated flecks or highlights do not.
+            const stableAcross=grid[center].slice(1,-1).filter(row=>colorDistance(row,paint)>threshold*.85).length;
+            if(stableAcross>=6)bands.push({i,j,center,color});
+        }
+        i=j;
+    }
+    return {paint,bluePaint,bands};
+}
+
+function classifyStripe(color, paint, bluePaint, votes) {
+    const [r,g,b]=color, intensity=lightness(color), base=lightness(paint);
+    const goldVote=votes.find(d=>d.class==='gold' && d.confidence>=.30);
+    if (g>r+5 && g>b+10) return 'green';
+    if (r>g+65 && r>b+105 && r>=150 && g<r*.58 && b<r*.15) return 'orange';
+    if (bluePaint ? (r>=g-7 && g>=b+12 && r>=paint[0]*1.30) :
+        (r>=g+10 && g>=r*.55 && g>=b+Math.max(16,(paint[1]-paint[2])*1.12))) return 'gold';
+    if (goldVote && r>=g-3 && g>=r*.66 && r-b<Math.max(55,paint[0]-paint[2]+10)) return 'gold';
+    if (intensity<base*.58 && Math.max(r,g,b)-Math.min(r,g,b)<Math.max(12,intensity*(bluePaint?.55:.27))) return 'black';
+    if (bluePaint && r-g>=13 && r-b>=10 && r<135) return 'brown';
+    if (!bluePaint && r-g>=Math.max(21,paint[0]*.215) && r-b>=14 && r>=paint[0]*.56) return 'red';
+    if (!bluePaint && r-g>=8 && r-b>=10 && r<paint[0]*.73) return 'brown';
+    const strong=votes.filter(d=>d.confidence>=.54);
+    if (strong.length && strong.every(d=>d.class===strong[0].class)) return strong[0].class;
+    return null;
+}
+
+function addMetallicStripe(strip, bands, detections, paint) {
+    const gold = detections.filter(d=>d.class==='gold' && d.confidence>=.30).sort((a,b)=>b.confidence-a.confidence);
+    const span = strip.length * strip.along;
+    for (const marker of gold) {
+        const center = Math.round(strip.position(marker.center));
+        if (center < 15 || center > strip.rgb.length-16 || bands.some(band=>Math.abs(center-band.center)<span*.095)) continue;
+        const radius = Math.max(2,Math.round(span*.028));
+        const patch = strip.rgb.slice(center-radius,center+radius+1);
+        const color = [0,1,2].map(c=>median(patch.map(p=>p[c])));
+        const [r,g,b] = color;
+        const intensity=lightness(color);
+        const left=median(strip.rgb.slice(center-3*radius,center-2*radius).map(lightness));
+        const right=median(strip.rgb.slice(center+2*radius+1,center+3*radius+1).map(lightness));
+        if (r>=g-3 && g>=r*.67 && r-b<55 && intensity<lightness(paint)*.98 &&
+            Math.min(left,right)-intensity>=4) {
+            bands.push({i:center-radius,j:center+radius,center,color});
+            return;
+        }
+    }
+}
+
+function inspectStripes(bitmap, candidate, passes, settings) {
+    if (candidate.clipped || candidate.body.confidence<.48) return null;
+    const body=profileBody(candidate,passes);
+    const nearby=passes.flatMap(pass=>pass.raw).filter(d=>d.class!=='resistor' && insideResistor(d.center,body.box,.22));
+    const axis=stripeAxis(body,nearby);
+    const strip=readStripeGrid(bitmap,body,axis);
+    if(!strip)return null;
+    const signal=boxStripes(strip);
+    if(!signal || signal.bands.length<2) return null;
+    const {bands,paint,bluePaint}=signal;
+    if(!bluePaint) addMetallicStripe(strip,bands,nearby,paint);
+    bands.sort((a,b)=>a.center-b.center);
+    const [ux,uy]=axis;
+    const labelled=bands.map(({i,j,center,color})=>{
+        const point=strip.point(center);
+        const votes=nearby.filter(d=>{
+            const [x,y]=d.center.map((value,n)=>value-point[n]);
+            return Math.abs(x*ux+y*uy)<=Math.max((j-i)/strip.along*.58,strip.length*.025) &&
+                Math.abs(x*uy-y*ux)<=strip.half*2.15;
+        });
+        const name=classifyStripe(color,paint,bluePaint,votes);
+        const vertices=[strip.point(i,-strip.half),strip.point(i,strip.half),strip.point(j,-strip.half),strip.point(j,strip.half)];
+        const x=vertices.map(p=>p[0]),y=vertices.map(p=>p[1]);
+        const position=(center/strip.along-strip.offset)/strip.length;
+        const capOrReflection = !name && !votes.some(d=>d.confidence>=.18) &&
+            (position < .14 || position > .86 || lightness(color)-lightness(paint) >= 6);
+        if(capOrReflection) return null;
+        return {class:name,confidence:0,center:point,box:[Math.min(...x),Math.min(...y),Math.max(...x),Math.max(...y)],source:'profile',
+            supported:votes.some(d=>d.class===name && d.confidence>=.18),
+            strong:votes.some(d=>d.class===name && d.confidence>=.43)};
+    }).filter(Boolean);
+    if(labelled.length<3 || labelled.length>5 || !labelled.every(d=>d.class))
+        return {count:labelled.length,bands:labelled};
+    const support=labelled.filter(d=>d.supported).length;
+    const strong=labelled.some(d=>d.strong);
+    if(support<2||!strong)return {count:labelled.length,bands:labelled};
+    const decoded=decodeDetections([body,...labelled],{...settings,resistor_box_margin:.23});
+    if(decoded.status!=='success' || !spansBody(labelled,body,decoded.angle_degrees,.42))
+        return {count:labelled.length,bands:labelled};
+    // Three-band images with a metallic outer stripe are easily confused
+    // with a four-band resistor whose fourth stripe has dropped out.
+    if(decoded.band_count===3 && (!labelled.every(d=>d.strong) || decoded.colors.some(c=>c==='gold'||c==='silver')))
+        return {count:labelled.length,bands:labelled};
+    return {count:labelled.length,bands:labelled,result:{
+        label:'body_profile',detections:[body,...labelled],
+        decoded:{...decoded,mean_band_confidence:null,evidence:'color_profile'}
+    }};
 }
 
 // Tan four-band bodies sometimes yield only one strong CNN color and a weak
@@ -618,7 +839,7 @@ self.onmessage = async ({data:m}) => {
   try {
     const settings={...config, automatic_recognition_bands:m.mode === "experimental" ? config.experimental_automatic_recognition_bands : config.automatic_recognition_bands};
     const {chosen,passes}=await scanBitmap(bitmap,settings,m.live);
-    self.postMessage({type:"result",id:m.id,width:bitmap.width,height:bitmap.height,detections:chosen.detections,decoded:chosen.decoded,pass:chosen.label,pass_count:passes.length,pass_details:passes.map(p=>({pass:p.label,status:p.decoded.status,detections:p.raw.slice(0,30).map(d=>({class:d.class,confidence:d.confidence}))})),worker_ms:performance.now()-t});
+    self.postMessage({type:"result",id:m.id,width:bitmap.width,height:bitmap.height,detections:chosen.detections,decoded:chosen.decoded,pass:chosen.label,pass_count:passes.length,pass_details:passes.map(p=>({pass:p.halfTurn ? p.label + " (180° check)" : p.label,status:p.decoded.status,detections:p.raw.slice(0,30).map(d=>({class:d.class,confidence:d.confidence}))})),worker_ms:performance.now()-t});
   } catch(e) { self.postMessage({type:"error",id:m.id,message:String(e.message || e)}); }
   finally { bitmap.close(); inFlight=false; }
 };
